@@ -19,7 +19,8 @@
   caveats in the same change.
 - The mark, the README banner and the social card come from
   `scripts/readme/build_readme_hero.py` via `make readme-hero`. Change the
-  generator, not the generated files.
+  generator, not the generated files. If the headline's words change, measure
+  them again with `uv run scripts/readme/measure_headline.py`.
 
 ## Build, Lint, and Test Commands
 
