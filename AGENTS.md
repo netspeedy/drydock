@@ -20,7 +20,9 @@
 - The mark, the README banner and the social card come from
   `scripts/readme/build_readme_hero.py` via `make readme-hero`. Change the
   generator, not the generated files. If the headline's words change, measure
-  them again with `uv run scripts/readme/measure_headline.py`.
+  them again with `uv run scripts/readme/measure_headline.py`. GitHub has no API for
+  the social preview, so the owner uploads `assets/drydock-social-card.png`
+  under Settings, General, Social preview.
 
 ## Build, Lint, and Test Commands
 
