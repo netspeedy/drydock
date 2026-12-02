@@ -1,0 +1,652 @@
+#!/bin/bash
+#
+# Prunes unused Docker data on macOS build machines. launchd runs this every
+# hour (and on wake and login); it only prunes when the interval has passed
+# since the last prune or the disk is running low.
+
+set -u
+
+VERSION="dev"
+# The formula fills this in with brew's log path.
+LOG_FILE_DEFAULT=""
+
+STATE_DIR="$HOME/Library/Application Support/drydock"
+CONFIG_FILE="$HOME/.config/drydock/config"
+DISK_PRUNE_GAP=7200
+LOG_LIMIT_BYTES=1048576
+
+interval_hours=6
+min_free_gb=20
+max_docker_disk_percent=80
+docker_disk="$HOME/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw"
+log_level=normal
+
+DOCKER=""
+BUILDERS_SUMMARY="none"
+RUN_OUT=""
+docker_disk_set=0
+# brew services sets DRYDOCK_LOG for the scheduled job, so it marks a launchd
+# run; a run from a terminal uses the path the formula wrote in above.
+if [ -n "${DRYDOCK_LOG:-}" ]; then
+    SOURCE=launchd
+    LOG_FILE="$DRYDOCK_LOG"
+else
+    SOURCE=manual
+    LOG_FILE="$LOG_FILE_DEFAULT"
+fi
+
+# launchd gives jobs only /usr/bin:/bin:/usr/sbin:/sbin, and brew services adds nothing.
+PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
+
+usage() {
+    cat <<'EOF'
+Usage: drydock [--force | status]
+
+Prunes unused Docker images, containers, networks, volumes and build cache
+once a prune is due: every interval_hours since the last one, or sooner when
+the Mac or Docker Desktop's disk image runs low. `brew services start drydock`
+runs it every hour; when nothing is due it exits without doing anything.
+
+Options:
+  --force     prune now, whatever the schedule
+  status      show the service, the last and next prune, disk use and the log
+  --version   print the version
+  --help      show this help
+
+Settings are read from ~/.config/drydock/config, which the first run creates
+with every setting commented out at its default.
+EOF
+}
+
+iso() { date -r "$1" '+%Y-%m-%dT%H:%M:%S%z'; }
+
+# A launchd run's output already goes to the log. A run from a terminal prints
+# and appends to the log too, so the log is the record of every check and prune.
+# INFO goes to stdout and the rest to stderr, so a debug line can't end up in a
+# command substitution's result.
+write_line() {
+    if [ "$1" = INFO ]; then printf '%s\n' "$2"; else printf '%s\n' "$2" >&2; fi
+    if [ "$SOURCE" = manual ] && [ -n "$LOG_FILE" ]; then
+        printf '%s\n' "$2" >>"$LOG_FILE" 2>/dev/null || true
+    fi
+}
+
+# time level source event key=value..., with values quoted when they have spaces.
+emit() {
+    local level="$1" event="$2" field key value fields=""
+    shift 2
+    for field in "$@"; do
+        key="${field%%=*}"
+        value="${field#*=}"
+        case "$value" in
+            *[[:space:]\"]*) value="\"${value//\"/\\\"}\"" ;;
+        esac
+        fields="$fields${fields:+ }$key=$value"
+    done
+    write_line "$level" "$(printf '%s %-5s %-7s %-6s %s' "$(iso "$(date +%s)")" "$level" "$SOURCE" "$event" "$fields")"
+}
+info() { emit INFO "$@"; }
+note() { if [ "$log_level" != quiet ]; then emit INFO "$@"; fi; }
+warn() { emit WARN "$@"; }
+error() { emit ERROR "$@"; }
+debug() { if [ "$log_level" = debug ]; then emit DEBUG "$@"; fi; }
+
+# The last lines of a failed command's output, indented under its error.
+log_output() {
+    local line
+    tail -n 20 "$RUN_OUT" | while IFS= read -r line; do write_line ERROR "    $line"; done
+}
+
+when() { date -r "$1" '+%Y-%m-%d %H:%M'; }
+# Home-relative paths for display; the ~ is meant literally.
+# shellcheck disable=SC2088
+tilde() { case "$1" in "$HOME"/*) printf '~/%s' "${1#"$HOME"/}" ;; *) printf '%s' "$1" ;; esac; }
+
+trim() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "$s"
+}
+
+set_number() {
+    local name="$1" value="$2" min="$3" max="$4" where="$5"
+    if [[ "$value" =~ ^[0-9]{1,7}$ ]] && [ "$((10#$value))" -ge "$min" ] && [ "$((10#$value))" -le "$max" ]; then
+        printf -v "$name" '%d' "$((10#$value))"
+    else
+        warn config "file=$where" "msg=$name must be a whole number from $min to $max; using ${!name}"
+    fi
+}
+
+write_default_config() {
+    if ! mkdir -p "${CONFIG_FILE%/*}" 2>/dev/null || ! cat >"$CONFIG_FILE" 2>/dev/null <<'EOF'; then
+# drydock settings. Every value below is the default; uncomment a line to
+# change it. See https://github.com/netspeedy/drydock#configuration
+
+# Hours between scheduled prunes.
+# interval_hours=6
+
+# Prune early when the Mac has less than this many GB free (0 turns it off).
+# min_free_gb=20
+
+# Prune early when Docker Desktop's disk image is fuller than this (0 turns it off).
+# max_docker_disk_percent=80
+
+# Docker Desktop's disk image, if you've moved it.
+# docker_disk=~/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw
+
+# How much to log: quiet (prunes and warnings), normal (also every hourly
+# check) or debug (also each step of a prune).
+# log_level=normal
+EOF
+        warn config "file=$CONFIG_FILE" "msg=couldn't create the config"
+    fi
+}
+
+# key=value lines; a typo falls back to the default rather than stopping pruning.
+load_config() {
+    local line key value lineno=0 where
+    if [ ! -e "$CONFIG_FILE" ]; then
+        [ "${1:-}" = read-only ] || write_default_config
+        return 0
+    fi
+    while IFS= read -r line || [ -n "$line" ]; do
+        lineno=$((lineno + 1))
+        where="$CONFIG_FILE:$lineno"
+        line="$(trim "$line")"
+        case "$line" in '' | '#'*) continue ;; esac
+        if [[ "$line" != *=* ]]; then
+            warn config "file=$where" "msg=expected key=value; ignored"
+            continue
+        fi
+        key="$(trim "${line%%=*}")"
+        value="$(trim "${line#*=}")"
+        case "$value" in
+            \"*\" | \'*\') value="${value:1:${#value}-2}" ;;
+        esac
+        case "$key" in
+            interval_hours) set_number interval_hours "$value" 1 8760 "$where" ;;
+            min_free_gb) set_number min_free_gb "$value" 0 1000000 "$where" ;;
+            max_docker_disk_percent) set_number max_docker_disk_percent "$value" 0 100 "$where" ;;
+            docker_disk)
+                case "$value" in \~/*) value="$HOME/${value#\~/}" ;; esac
+                docker_disk="$value"
+                docker_disk_set=1
+                ;;
+            log_level)
+                case "$value" in
+                    quiet | normal | debug) log_level="$value" ;;
+                    *) warn config "file=$where" "msg=log_level must be quiet, normal or debug; using $log_level" ;;
+                esac
+                ;;
+            *) warn config "file=$where" "msg=unknown setting '$key'; ignored" ;;
+        esac
+    done <"$CONFIG_FILE"
+}
+
+# Nothing on macOS rotates a launchd job's log, so the job does: past the limit
+# it becomes .1, replacing the last one. launchd's descriptor follows the
+# rename, so a launchd run moves its own output to the new file too.
+rotate_log() {
+    local size
+    [ -n "$LOG_FILE" ] && [ -f "$LOG_FILE" ] || return 0
+    size="$(stat -f %z "$LOG_FILE" 2>/dev/null)" || return 0
+    [ "$size" -ge "$LOG_LIMIT_BYTES" ] || return 0
+    mv -f "$LOG_FILE" "$LOG_FILE.1" || return 0
+    if [ "$SOURCE" = launchd ]; then
+        exec >>"$LOG_FILE" 2>&1
+    fi
+}
+
+read_stamp() {
+    local value
+    value="$(cat "$STATE_DIR/$1" 2>/dev/null)" || value=0
+    [[ "$value" =~ ^[0-9]+$ ]] || value=0
+    printf '%s\n' "$value"
+}
+
+write_stamp() {
+    mkdir -p "$STATE_DIR" &&
+        printf '%s\n' "$2" >"$STATE_DIR/$1.$$" &&
+        mv -f "$STATE_DIR/$1.$$" "$STATE_DIR/$1"
+}
+
+# A stamp in the future (the clock went backwards) counts as elapsed, so a bad
+# clock can't hold pruning off. The hourly ticks land a second or two either side
+# of the hour, so five minutes' grace stops 6h becoming 7h.
+elapsed() {
+    local now="$1" since="$2" needed="$3"
+    [ "$since" -gt "$now" ] || [ $((now - since)) -ge $((needed - 300)) ]
+}
+
+free_gb() {
+    df -Pk "$HOME" 2>/dev/null | awk 'NR == 2 { printf "%d\n", $4 / 1048576 }'
+}
+
+# Docker.raw is sparse: du gives the space it really uses, stat the size it can grow to.
+docker_disk_percent() {
+    local size kb
+    if [ ! -e "$docker_disk" ]; then
+        [ "$docker_disk_set" -eq 0 ] || warn disk "file=$docker_disk" "msg=docker_disk doesn't exist; its 80% check is off"
+        return 1
+    fi
+    size="$(stat -f %z "$docker_disk" 2>/dev/null)"
+    kb="$(du -k "$docker_disk" 2>/dev/null | awk '{ print $1 }')"
+    if ! [[ "$size" =~ ^[0-9]+$ && "$kb" =~ ^[0-9]+$ ]] || [ "$size" -eq 0 ]; then
+        warn disk "file=$docker_disk" "msg=couldn't read its size; the 80% check is off"
+        return 1
+    fi
+    printf '%d\n' "$((kb * 1024 * 100 / size))"
+}
+
+# macOS has no timeout(1). launchd never starts a second copy of a running job,
+# so one hung Docker call would otherwise stop every later run. Output goes to
+# $RUN_OUT rather than a pipe: a docker plugin left running after the kill would
+# hold a command substitution open.
+run_with_timeout() {
+    local seconds="$1" pid watcher rc=0
+    shift
+    "$@" >"$RUN_OUT" 2>&1 &
+    pid=$!
+    (
+        waited=0
+        while [ "$waited" -lt "$seconds" ]; do
+            sleep 1
+            kill -0 "$pid" 2>/dev/null || exit 0
+            waited=$((waited + 1))
+        done
+        kill -TERM "$pid" 2>/dev/null
+        sleep 5
+        kill -KILL "$pid" 2>/dev/null
+    ) >/dev/null 2>&1 &
+    watcher=$!
+    { wait "$pid"; } 2>/dev/null || rc=$?
+    kill "$watcher" 2>/dev/null
+    { wait "$watcher"; } 2>/dev/null
+    return "$rc"
+}
+
+describe_failure() {
+    case "$1" in
+        137 | 143) printf 'timed out after %s seconds' "$2" ;;
+        *) printf 'exit status %s' "$1" ;;
+    esac
+}
+
+find_docker() {
+    local candidate
+    if candidate="$(command -v docker 2>/dev/null)"; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    for candidate in /usr/local/bin/docker /opt/homebrew/bin/docker \
+        "$HOME/.docker/bin/docker" /Applications/Docker.app/Contents/Resources/bin/docker; do
+        if [ -x "$candidate" ]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# launchd doesn't pass on a shell's DOCKER_HOST. With no current context set,
+# the CLI falls back to /var/run/docker.sock, which Docker Desktop only creates
+# when it's allowed to; its own socket is always in ~/.docker/run.
+resolve_docker_host() {
+    local context
+    [ -z "${DOCKER_HOST:-}" ] || return 0
+    context=""
+    if run_with_timeout 10 "$DOCKER" context show; then
+        context="$(cat "$RUN_OUT")"
+    fi
+    if [ -n "$context" ] && [ "$context" != "default" ]; then
+        return 0
+    fi
+    if [ ! -S /var/run/docker.sock ] && [ -S "$HOME/.docker/run/docker.sock" ]; then
+        export DOCKER_HOST="unix://$HOME/.docker/run/docker.sock"
+    fi
+}
+
+# The engine the CLI will talk to. The current context can point at another host,
+# and a prune there would take that host's images and volumes.
+docker_endpoint() {
+    if [ -n "${DOCKER_HOST:-}" ]; then
+        printf '%s\n' "$DOCKER_HOST"
+        return 0
+    fi
+    run_with_timeout 10 "$DOCKER" context inspect --format '{{.Endpoints.docker.Host}}' || return 1
+    cat "$RUN_OUT"
+}
+
+is_desktop_endpoint() {
+    case "$1" in
+        unix://*) [ "${1#unix://}" -ef "$HOME/.docker/run/docker.sock" ] ;;
+        *) return 1 ;;
+    esac
+}
+
+reclaimed() {
+    printf '%s\n' "$1" | awk '
+        /^Total reclaimed space:/ || /^Total:/ { value = $NF }
+        END { print (value == "" ? "0B" : value) }'
+}
+
+# What a prune listed as deleted, from Docker's section headings. Images are
+# left out: Docker lists their layers too, so a count would mislead.
+removed() {
+    printf '%s\n' "$1" | awk '
+        /^Deleted Containers:/ { kind = "container"; next }
+        /^Deleted Networks:/ { kind = "network"; next }
+        /^Deleted Volumes:/ { kind = "volume"; next }
+        /^Deleted build cache objects:/ { kind = "cache object"; next }
+        /^[A-Z]/ || /^$/ { kind = ""; next }
+        kind != "" { count[kind]++ }
+        END {
+            split("container,network,volume,cache object", kinds, ",")
+            for (i = 1; i <= 4; i++) {
+                n = count[kinds[i]]
+                if (n) out = out (out == "" ? "" : ", ") n " " kinds[i] (n == 1 ? "" : "s")
+            }
+            print out
+        }'
+}
+
+# "<reclaimed>|<what was removed>", split by the caller into two fields.
+prune_summary() {
+    printf '%s|%s' "$(reclaimed "$1")" "$(removed "$1")"
+}
+
+is_local_endpoint() {
+    local host
+    case "$1" in unix://*) return 0 ;; esac
+    run_with_timeout 10 "$DOCKER" context inspect "$1" --format '{{.Endpoints.docker.Host}}' || return 1
+    host="$(cat "$RUN_OUT")"
+    case "$host" in unix://*) return 0 ;; esac
+    return 1
+}
+
+# system prune only clears the default builder. Extra builders are pruned only
+# when they're local docker-container builders that are already running: remote,
+# Kubernetes and cloud builders can hold caches other people share, and pruning
+# a stopped builder would boot it.
+prune_builders() {
+    local jq list candidates name endpoints endpoint is_local summary=""
+    if ! jq="$(command -v jq 2>/dev/null)"; then
+        warn prune "msg=jq not found; buildx builders other than the default weren't pruned"
+        BUILDERS_SUMMARY="skipped"
+        return 0
+    fi
+    if ! run_with_timeout 60 "$DOCKER" buildx ls --format json; then
+        warn prune "msg=couldn't list buildx builders; they weren't pruned"
+        BUILDERS_SUMMARY="skipped"
+        return 0
+    fi
+    list="$(cat "$RUN_OUT")"
+    if ! candidates="$(printf '%s\n' "$list" | "$jq" -r '
+        select(.Driver == "docker-container" and (.Nodes | length) > 0 and all(.Nodes[]; .Status == "running"))
+        | [.Name, (.Nodes | map(.Endpoint) | join(" "))] | @tsv' 2>/dev/null)"; then
+        warn prune "msg=couldn't read docker buildx ls output; builders weren't pruned"
+        BUILDERS_SUMMARY="skipped"
+        return 0
+    fi
+    while IFS=$'\t' read -r name endpoints; do
+        [ -n "$name" ] || continue
+        is_local=1
+        for endpoint in $endpoints; do
+            is_local_endpoint "$endpoint" || is_local=0
+        done
+        if [ "$is_local" -eq 0 ]; then
+            debug prune "builder=$name" "msg=has a node off this Mac; not pruned"
+            continue
+        fi
+        debug prune "builder=$name" "msg=running docker buildx prune --all --force --builder $name"
+        if run_with_timeout 1800 "$DOCKER" buildx prune --all --force --builder "$name"; then
+            summary="$summary${summary:+,}$name:$(reclaimed "$(cat "$RUN_OUT")")"
+        else
+            error prune "builder=$name" "msg=docker buildx prune failed ($(describe_failure $? 1800))"
+            log_output
+            summary="$summary${summary:+,}$name:failed"
+        fi
+    done <<EOF
+$candidates
+EOF
+    BUILDERS_SUMMARY="${summary:-none}"
+}
+
+prune_step() {
+    local label="$1" rc=0
+    shift
+    debug prune "msg=running docker $*"
+    run_with_timeout 1800 "$DOCKER" "$@" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        prune_summary "$(cat "$RUN_OUT")"
+        return 0
+    fi
+    error prune "step=$label" "msg=$(describe_failure "$rc" 1800)"
+    log_output
+    printf 'failed|\n'
+    return 1
+}
+
+# The next interval prune as a log field value.
+next_field() {
+    if [ "$1" -eq 0 ]; then printf 'next-check'; else iso $(($1 + interval_hours * 3600)); fi
+}
+
+# When the interval next falls due, and why, for status.
+next_prune() {
+    local now="$1" last="$2" last_disk="$3" low="$4" full="$5" next
+    if [ "$last" -eq 0 ]; then
+        printf 'at the next check'
+        return
+    fi
+    next=$((last + interval_hours * 3600))
+    printf 'about %s' "$(when "$next")"
+    if [ "$low" -eq 1 ] || [ "$full" -eq 1 ]; then
+        printf ', or %s when the disk check can run again' "$(when $((last_disk + DISK_PRUNE_GAP)))"
+    fi
+}
+
+service_state() {
+    local label info
+    label="$(launchctl list 2>/dev/null | awk '$3 ~ /drydock$/ { print $3; exit }')"
+    if [ -z "$label" ]; then
+        printf 'not loaded (start it with brew services start drydock)'
+        return
+    fi
+    info="$(launchctl print "gui/$(id -u)/$label" 2>/dev/null)"
+    printf 'loaded as %s, %s runs, last exit %s' "$label" \
+        "$(printf '%s\n' "$info" | awk -F' = ' '$1 ~ /^[[:space:]]*runs$/ { print $2; exit }')" \
+        "$(printf '%s\n' "$info" | awk -F' = ' '$1 ~ /last exit code/ { print $2; exit }')"
+}
+
+# One line when the running version changes, so an upgrade shows in the log.
+note_version() {
+    local previous
+    [ "$VERSION" != dev ] || return 0
+    previous="$(cat "$STATE_DIR/version" 2>/dev/null)"
+    [ "$previous" != "$VERSION" ] || return 0
+    note start "version=$VERSION" ${previous:+"previous=$previous"}
+    mkdir -p "$STATE_DIR" && printf '%s\n' "$VERSION" >"$STATE_DIR/version"
+}
+
+status() {
+    load_config read-only
+    local now last last_disk free percent low=0 full=0
+    now="$(date +%s)"
+    last="$(read_stamp last-prune)"
+    last_disk="$(read_stamp last-disk-prune)"
+    free="$(free_gb)"
+    percent="$(docker_disk_percent 2>/dev/null)" || percent=""
+    if [ -n "$free" ] && [ "$min_free_gb" -gt 0 ] && [ "$free" -lt "$min_free_gb" ]; then low=1; fi
+    if [ -n "$percent" ] && [ "$max_docker_disk_percent" -gt 0 ] && [ "$percent" -gt "$max_docker_disk_percent" ]; then full=1; fi
+
+    printf 'version:     %s\n' "$VERSION"
+    printf 'service:     %s\n' "$(service_state)"
+    if [ "$last" -eq 0 ]; then
+        printf 'last prune:  never\n'
+    else
+        printf 'last prune:  %s\n' "$(when "$last")"
+    fi
+    printf 'next prune:  %s (every %sh; sooner under %s GB free or past %s%% Docker.raw)\n' \
+        "$(next_prune "$now" "$last" "$last_disk" "$low" "$full")" "$interval_hours" "$min_free_gb" "$max_docker_disk_percent"
+    printf 'free space:  %s GB\n' "${free:-?}"
+    if [ -n "$percent" ]; then
+        printf 'Docker.raw:  %s%% full\n' "$percent"
+    else
+        printf 'Docker.raw:  not found at %s\n' "$(tilde "$docker_disk")"
+    fi
+    printf 'config:      %s%s\n' "$(tilde "$CONFIG_FILE")" "$([ -e "$CONFIG_FILE" ] || printf ' (not created yet)')"
+    if [ -n "$LOG_FILE" ]; then
+        printf 'log:         %s (%s, log_level %s)\n' "$(tilde "$LOG_FILE")" \
+            "$([ -f "$LOG_FILE" ] && printf '%s bytes' "$(stat -f %z "$LOG_FILE")" || printf 'empty')" "$log_level"
+        if [ -s "$LOG_FILE" ]; then
+            printf 'last entry:  %s\n' "$(tail -n 1 "$LOG_FILE")"
+        fi
+    else
+        printf 'log:         launchd output only (not installed by brew)\n'
+    fi
+}
+
+main() {
+    local force=0
+    case "${1:-}" in
+        '') ;;
+        status)
+            status
+            return 0
+            ;;
+        --force | -f) force=1 ;;
+        --version | -V)
+            printf 'drydock %s\n' "$VERSION"
+            return 0
+            ;;
+        --help | -h)
+            usage
+            return 0
+            ;;
+        *)
+            printf 'drydock: unknown option: %s\n\n' "$1" >&2
+            usage >&2
+            return 2
+            ;;
+    esac
+    if [ "$#" -gt 1 ]; then
+        usage >&2
+        return 2
+    fi
+
+    rotate_log
+    load_config
+    note_version
+
+    local now last last_disk free percent reasons="" disk_reasons="" low_disk=0 full_image=0
+    now="$(date +%s)"
+    last="$(read_stamp last-prune)"
+    last_disk="$(read_stamp last-disk-prune)"
+    free="$(free_gb)"
+    percent="$(docker_disk_percent)" || percent=""
+
+    if [ -n "$free" ] && [ "$min_free_gb" -gt 0 ] && [ "$free" -lt "$min_free_gb" ]; then
+        low_disk=1
+        disk_reasons="low-disk"
+    fi
+    if [ -n "$percent" ] && [ "$max_docker_disk_percent" -gt 0 ] && [ "$percent" -gt "$max_docker_disk_percent" ]; then
+        full_image=1
+    fi
+
+    [ "$force" -eq 0 ] || reasons="forced"
+    if elapsed "$now" "$last" $((interval_hours * 3600)); then
+        reasons="$reasons${reasons:+,}interval"
+    fi
+    if ! elapsed "$now" "$last_disk" "$DISK_PRUNE_GAP"; then
+        low_disk=0
+        full_image=0
+        disk_reasons=""
+    fi
+    reasons="$reasons${reasons:+${disk_reasons:+,}}$disk_reasons"
+    if [ -z "$reasons" ] && [ "$full_image" -eq 0 ]; then
+        note check "result=nothing-due" "next_prune=$(next_field "$last")" "free_gb=${free:-?}" ${percent:+"docker_raw=$percent%"}
+        return 0
+    fi
+
+    if ! DOCKER="$(find_docker)"; then
+        warn skip "reason=${reasons:-docker-disk}" "msg=docker isn't installed; nothing pruned"
+        return "$force"
+    fi
+    PATH="${DOCKER%/*}:$PATH"
+    export PATH
+    debug prune "reason=${reasons:-docker-disk}" "docker=$DOCKER"
+    RUN_OUT="$(mktemp "${TMPDIR:-/tmp}/drydock.XXXXXX")" || {
+        error skip "msg=couldn't create a temporary file; nothing pruned"
+        return 1
+    }
+    trap '/bin/rm -f "$RUN_OUT"' EXIT
+    resolve_docker_host
+
+    local endpoint
+    endpoint="$(docker_endpoint)" || endpoint=""
+    debug prune "endpoint=${endpoint:-unknown}"
+    case "$endpoint" in
+        unix://*) ;;
+        *)
+            warn skip "reason=${reasons:-docker-disk}" "endpoint=${endpoint:-unknown}" "msg=not a socket on this Mac; nothing pruned"
+            return "$force"
+            ;;
+    esac
+    # Docker.raw belongs to Docker Desktop; on Colima or OrbStack it's a leftover.
+    if [ "$full_image" -eq 1 ]; then
+        if is_desktop_endpoint "$endpoint"; then
+            disk_reasons="$disk_reasons${disk_reasons:+,}docker-disk"
+            reasons="$reasons${reasons:+,}docker-disk"
+        else
+            debug check "docker_raw=$percent%" "msg=the engine isn't Docker Desktop's; Docker.raw ignored"
+            full_image=0
+        fi
+    fi
+    if [ -z "$reasons" ]; then
+        note check "result=nothing-due" "next_prune=$(next_field "$last")" "free_gb=${free:-?}"
+        return 0
+    fi
+
+    if ! run_with_timeout 30 "$DOCKER" info; then
+        if [ "$force" -eq 1 ]; then
+            info skip "reason=forced" "msg=Docker isn't running; nothing pruned"
+            return 1
+        fi
+        info skip "reason=$reasons" "msg=Docker isn't running; will retry next hour"
+        return 0
+    fi
+
+    local rc=0 system volumes free_after percent_after started
+    started="$(date +%s)"
+    system="$(prune_step "system prune" system prune --all --force)" || rc=1
+    volumes="$(prune_step "volume prune" volume prune --all --force)" || rc=1
+    prune_builders
+
+    write_stamp last-prune "$now" || warn prune "file=$STATE_DIR/last-prune" "msg=couldn't write the stamp"
+    if [ -n "$disk_reasons" ]; then
+        write_stamp last-disk-prune "$now" || warn prune "file=$STATE_DIR/last-disk-prune" "msg=couldn't write the stamp"
+    fi
+
+    free_after="$(free_gb)"
+    percent_after="$(docker_disk_percent)" || percent_after=""
+    local system_removed="${system#*|}" volumes_removed="${volumes#*|}"
+    info prune "reason=$reasons" "duration=$(($(date +%s) - started))s" \
+        "system=${system%%|*}" ${system_removed:+"system_removed=$system_removed"} \
+        "volumes=${volumes%%|*}" ${volumes_removed:+"volumes_removed=$volumes_removed"} \
+        "builders=$BUILDERS_SUMMARY" "free_gb=${free:-?}->${free_after:-?}" \
+        ${percent:+"docker_raw=$percent%->${percent_after:-?}%"} "next_prune=$(next_field "$now")"
+
+    if [ "$low_disk" -eq 1 ] && [ -n "$free_after" ] && [ "$free_after" -lt "$min_free_gb" ]; then
+        warn prune "free_gb=$free_after" "msg=still under $min_free_gb GB free; if it stays there, something other than Docker is filling the disk"
+    fi
+    if [ "$full_image" -eq 1 ] && [ -n "$percent_after" ] && [ "$percent_after" -gt "$max_docker_disk_percent" ]; then
+        warn prune "docker_raw=$percent_after%" "msg=Docker.raw is still over $max_docker_disk_percent%; Docker Desktop can take a while to hand freed space back"
+    fi
+    return "$rc"
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    main "$@"
+fi
