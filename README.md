@@ -177,28 +177,21 @@ make test
 make formula-check
 ```
 
-`make lint` runs shellcheck and yamllint. `make test` runs `tests/run.sh`, which
-drives the script against stub `docker` and `df` commands in a throwaway home
-directory; it needs macOS. `make formula-check` builds a release tarball from your
-checkout, installs it from a temporary local tap with the same formula the release
-workflow publishes, and checks the launchd job `brew services` would load. It
-uninstalls everything afterwards. The script must keep working on the bash 3.2 that
-macOS ships.
+`make lint` runs shellcheck and yamllint. `make test` runs the script against
+stub `docker` and `df` commands in a throwaway home directory, so it never touches
+your real Docker, but it does need macOS. `make formula-check` installs the formula
+from a temporary local tap, checks the launchd job it sets up, then removes it
+again; it won't run on a Mac that already has drydock installed. Keep the script
+working on the bash 3.2 that comes with macOS.
 
-Releases are automatic. Merging a release-bearing commit (`feat:`, `fix:` and the
-like) tags a release candidate; a person promotes it with the Promote Release
-Candidate workflow, and the stable tag publishes the formula to
-[netspeedy/homebrew-tap](https://github.com/netspeedy/homebrew-tap).
+Merging a `feat:` or `fix:` change tags a release candidate. Promote it with the
+Promote Release Candidate workflow when you're happy with it, and the formula in
+[netspeedy/homebrew-tap](https://github.com/netspeedy/homebrew-tap) updates itself.
 
-The banner at the top of this page and the social card are generated. Edit the
-copy, layout or timing in `scripts/readme/build_readme_hero.py` and run `make
-readme-hero`. That rebuilds `assets/drydock-readme-hero.svg` and
-`assets/drydock-social-card.png`, which is the image for GitHub's social preview
-and is uploaded by hand in the repository settings. It runs the script with `uv`,
-which installs the pinned fontTools it subsets the fonts with, and renders the card
-with headless Chrome or Chromium. The fonts come from assets.netspeedy.io, so the
-first run needs network access. If you change the headline's words, measure them
-again with `uv run scripts/readme/measure_headline.py`.
+The banner and the social card come from `scripts/readme/build_readme_hero.py`.
+Change it there and run `make readme-hero` to rebuild both; you'll need `uv` and
+Chrome or Chromium. GitHub has no API for social previews, so the card is uploaded
+by hand in the repository settings.
 
 ## License
 
