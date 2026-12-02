@@ -31,7 +31,7 @@ brew install netspeedy/tap/drydock
 brew services start drydock
 ```
 
-> On recent Homebrew, new third-party taps require explicit trust. If installation is refused, run `brew trust netspeedy/tap` once, then install again.
+> Recent Homebrew won't install from a third-party tap until you trust it. If the install is refused, run `brew trust netspeedy/tap` once and try again.
 
 `brew services start` loads the job for your user, and it runs straight away, so
 the first prune happens then if Docker is running. After `brew upgrade drydock`,
