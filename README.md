@@ -184,15 +184,6 @@ from a temporary local tap, checks the launchd job it sets up, then removes it
 again; it won't run on a Mac that already has drydock installed. Keep the script
 working on the bash 3.2 that comes with macOS.
 
-Merging a `feat:` or `fix:` change tags a release candidate. Promote it with the
-Promote Release Candidate workflow when you're happy with it, and the formula in
-[netspeedy/homebrew-tap](https://github.com/netspeedy/homebrew-tap) updates itself.
-
-The banner and the social card come from `scripts/readme/build_readme_hero.py`.
-Change it there and run `make readme-hero` to rebuild both; you'll need `uv` and
-Chrome or Chromium. GitHub has no API for social previews, so the card is uploaded
-by hand in the repository settings.
-
 ## License
 
 Copyright © 2026 [Simon Oakes](https://github.com/soakes). Released under the
