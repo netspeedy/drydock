@@ -145,7 +145,11 @@ jobs:
             release-assets.yml
 
       - name: Create and push stable tag
-        if: steps.current.outputs.current == 'true' && steps.existing.outputs.release_required == 'true' && steps.release.outputs.release_required == 'true' && steps.authors.outputs.automated_only == 'true'
+        if: >-
+          steps.current.outputs.current == 'true'
+          && steps.existing.outputs.release_required == 'true'
+          && steps.release.outputs.release_required == 'true'
+          && steps.authors.outputs.automated_only == 'true'
         env:
           RELEASE_AUTOMATION_TOKEN: ${{ secrets.RELEASE_AUTOMATION_TOKEN }}
         run: |
@@ -156,7 +160,11 @@ jobs:
             "refs/tags/${{ steps.candidate.outputs.stable_tag }}"
 
       - name: Wait for stable publish workflows
-        if: steps.current.outputs.current == 'true' && steps.existing.outputs.release_required == 'true' && steps.release.outputs.release_required == 'true' && steps.authors.outputs.automated_only == 'true'
+        if: >-
+          steps.current.outputs.current == 'true'
+          && steps.existing.outputs.release_required == 'true'
+          && steps.release.outputs.release_required == 'true'
+          && steps.authors.outputs.automated_only == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -181,10 +189,13 @@ jobs:
             exit 0
           fi
           if [ "${{ steps.authors.outputs.automated_only }}" != "true" ]; then
-            printf "Created release candidate \`%s\` for \`%s\` and validated its publish path. It includes %s release-bearing change(s) that people merged, so promote it with the \`Promote Release Candidate\` workflow when it is ready.\n" \
-              "${{ steps.candidate.outputs.candidate_tag }}" \
-              "${{ steps.candidate.outputs.stable_tag }}" \
-              "${{ steps.authors.outputs.human_commits }}" >> "${GITHUB_STEP_SUMMARY}"
+            {
+              printf "Created release candidate \`%s\` for \`%s\` and validated its publish path. " \
+                "${{ steps.candidate.outputs.candidate_tag }}" \
+                "${{ steps.candidate.outputs.stable_tag }}"
+              printf "It includes %s release-bearing change(s) that people merged, so promote it with the \`Promote Release Candidate\` workflow when it is ready.\n" \
+                "${{ steps.authors.outputs.human_commits }}"
+            } >> "${GITHUB_STEP_SUMMARY}"
             exit 0
           fi
           printf "Created \`%s\`, validated it, and promoted \`%s\`.\n" \
