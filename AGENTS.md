@@ -68,10 +68,19 @@
   least-privilege and scoped to the jobs that need them. Pull requests validate
   code and packaging without access to release or publish credentials.
 - Workflows commit and tag as `netspeedybot`
-  (`45371234+netspeedybot@users.noreply.github.com`).
-  `scripts/release/automated-only.sh` trusts that email, so nobody commits or
-  tags as `netspeedybot` by hand. That script is byte-identical to the copies in
-  s3ctl, zquota, s3mirror, joflux and blackhole-threats; change them together.
+  (`45371234+netspeedybot@users.noreply.github.com`), and nobody commits or
+  tags as `netspeedybot` by hand.
+- `scripts/release/automated-only.sh` counts a commit as a bot's only when
+  GitHub signed it as well as named it: the author email is one it lists,
+  GitHub's commits API reports the commit verified, and GitHub's `web-flow`
+  committed it, as on a squash merge. Anyone who can push can type a bot's
+  email into a commit, so the email alone proves nothing. The script asks
+  GitHub through `gh`, so its step needs `GH_TOKEN`, and a commit it gets no
+  answer about counts as a person's. That script is byte-identical to the
+  copies in the other netspeedy release repositories; change them together.
+- Pull requests are squash-merged only. Merge commits and rebase merges are
+  off in the repository settings, because both keep each commit's own author,
+  which would let a commit naming Dependabot reach `main`.
 - `feat:`, `fix:`, `perf:`, `revert:`, `deps:`, `build:`, `packaging:` and
   `release:` commits cut releases (`scripts/release/next-release.sh` decides);
   `docs:`, `ci:`, `chore:` and `test:` don't. Every release-bearing push to
